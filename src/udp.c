@@ -338,6 +338,45 @@ slirp_os_socket udp_attach(struct socket *so, unsigned short af)
     return (so->s);
 }
 
+/* Echo requests that may be waiting for a reply as UDP at once */
+#define UDP_ECHO_MAX 64
+
+/*
+ * udp_attach() for an ICMP or ICMPv6 echo request that is sent to the UDP echo
+ * service for lack of an ICMP socket (on Windows, practically always).
+ *
+ * A reply or an ICMP error detaches the socket at once, but most hosts just
+ * drop the datagram. A guest that probes many hosts (traceroute-style, hundreds
+ * of requests a second) would then pile up thousands of host sockets and
+ * ephemeral ports. So stop waiting for a reply after SO_EXPIREFAST, and past
+ * UDP_ECHO_MAX sockets give up the oldest request as lost to make room for the
+ * new one.
+ */
+slirp_os_socket udp_attach_echo(struct socket *so, unsigned short af)
+{
+    Slirp *slirp = so->slirp;
+    struct socket *echo, *oldest = NULL;
+    int count = 0;
+
+    /* udb has the newest sockets first; so is not on it yet */
+    for (echo = slirp->udb.so_next; echo != &slirp->udb; echo = echo->so_next) {
+        if (echo->so_type == IPPROTO_ICMP || echo->so_type == IPPROTO_ICMPV6) {
+            oldest = echo;
+            count++;
+        }
+    }
+    if (count >= UDP_ECHO_MAX) {
+        udp_detach(oldest);
+    }
+
+    /* A failed attempt at a raw socket leaves another type, see icmp_send() */
+    so->so_type = af == AF_INET6 ? IPPROTO_ICMPV6 : IPPROTO_ICMP;
+    if (have_valid_socket(udp_attach(so, af))) {
+        so->so_expire = curtime + SO_EXPIREFAST;
+    }
+    return so->s;
+}
+
 void udp_detach(struct socket *so)
 {
     slirp_unregister_poll_socket(so);

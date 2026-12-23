@@ -83,6 +83,8 @@ void udp_cleanup(Slirp *);
 void udp_input(register struct mbuf *, int);
 /* Create a host UDP socket, bound to this socket */
 slirp_os_socket udp_attach(struct socket *, unsigned short af);
+/* Create a host UDP socket for an echo request that is sent as UDP */
+slirp_os_socket udp_attach_echo(struct socket *, unsigned short af);
 /* Destroy socket */
 void udp_detach(struct socket *);
 /* Re-attach a socket if family changed */

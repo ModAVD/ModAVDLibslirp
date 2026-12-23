@@ -245,7 +245,7 @@ void icmp_input(struct mbuf *m, int hlen)
             /* We could not send this as ICMP, try to send it on UDP echo
              * service (7), wishfully hoping that it is open there. */
 
-            if (not_valid_socket(udp_attach(so, AF_INET))) {
+            if (not_valid_socket(udp_attach_echo(so, AF_INET))) {
                 DEBUG_MISC("icmp_input udp_attach errno = %d-%s", errno,
                            strerror(errno));
                 sofree(so);
