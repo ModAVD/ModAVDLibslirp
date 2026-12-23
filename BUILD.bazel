@@ -176,3 +176,14 @@ cc_test(
         "@glib//glib",
     ],
 )
+
+cc_test(
+    name = "winsocktest",
+    size = "small",
+    srcs = ["test/winsocktest.c"],
+    target_compatible_with = ["@platforms//os:windows"],
+    deps = [
+        ":libslirp",
+        "@glib//glib",
+    ],
+)
