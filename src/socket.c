@@ -218,6 +218,14 @@ int soread(struct socket *so)
             sofcantrcvmore(so);
 
             if (err == ECONNABORTED || err == ECONNRESET || err == ECONNREFUSED ||
+#ifdef _WIN32
+                /*
+                 * The host gave up on the connection (keepalive or
+                 * retransmission timeout). A FIN would make what the guest has
+                 * got so far look complete.
+                 */
+                err == ETIMEDOUT || err == ENETRESET ||
+#endif
                 err == ENOTCONN || err == EPIPE) {
                 tcp_drop(sototcpcb(so), err);
             } else {

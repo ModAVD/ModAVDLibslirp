@@ -367,6 +367,56 @@ void tcp_sockclosed(struct tcpcb *tp)
     tcp_output(tp);
 }
 
+#ifdef _WIN32
+/*
+ * Turn on TCP keepalive, with short timers, on the host socket of a connection
+ * the guest has opened.
+ *
+ * Only the host socket talks to the peer. When the peer, or something on the
+ * path, silently stops answering, that socket stays ESTABLISHED with nothing to
+ * send and nothing arriving, and the guest keeps a connection that will never
+ * deliver another byte. With keepalive the host probes a connection that has
+ * been idle for `idle` seconds and gives up after `cnt` unanswered probes,
+ * `intvl` seconds apart; soread() then resets the guest's connection. A live
+ * peer answers the probes however long it stays quiet.
+ *
+ * ANDROID_EMU_SLIRP_TCP_KEEPALIVE=<idle>,<intvl>,<cnt> overrides the timers;
+ * "0" turns keepalive off.
+ */
+static void tcp_set_keepalive(slirp_os_socket s)
+{
+    static int idle = -1, intvl, cnt;
+    int opt = 1;
+
+    if (idle < 0) {
+        const char *env = g_getenv("ANDROID_EMU_SLIRP_TCP_KEEPALIVE");
+        int i, v, c, n;
+
+        idle = 3;
+        intvl = 1;
+        cnt = 5;
+        if (env) {
+            n = sscanf(env, "%d,%d,%d", &i, &v, &c);
+            if (n >= 1 && i <= 0) {
+                idle = 0;
+            } else if (n == 3 && v > 0 && c > 0) {
+                idle = i;
+                intvl = v;
+                cnt = c;
+            }
+        }
+    }
+    if (idle == 0) {
+        return;
+    }
+
+    setsockopt(s, SOL_SOCKET, SO_KEEPALIVE, &opt, sizeof(opt));
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle));
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof(intvl));
+    setsockopt(s, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof(cnt));
+}
+#endif
+
 /*
  * Only do a connect, the tcp fields will be set in tcp_input
  * return 0 if there's a result of the connect,
@@ -407,6 +457,9 @@ int tcp_fconnect(struct socket *so, unsigned short af, struct gfwd_list *head)
         setsockopt(s, SOL_SOCKET, SO_OOBINLINE, (const void *) &opt, sizeof(opt));
         opt = 1;
         setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const void *) &opt, sizeof(opt));
+#ifdef _WIN32
+        tcp_set_keepalive(s);
+#endif
 
         addr = so->fhost.ss;
         DEBUG_CALL(" connect()ing");
