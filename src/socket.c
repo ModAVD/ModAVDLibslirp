@@ -185,11 +185,14 @@ int soread(struct socket *so)
     DEBUG_ARG("so = %p", so);
 
     /*
-     * No need to check if there's enough room to read.
-     * soread wouldn't have been called if there weren't
+     * There is room to read when the socket was polled for reading. An error
+     * is also reported to a socket that was only polled for writing, and then
+     * the guest's buffer may be full: leave it to sowrite().
      */
     buf_len = sopreprbuf(so, iov, &n);
-    assert(buf_len != 0);
+    if (buf_len == 0) {
+        return 0;
+    }
 
     nn = recv(so->s, iov[0].iov_base, iov[0].iov_len, 0);
     if (nn <= 0) {
@@ -411,7 +414,7 @@ int sosendoob(struct socket *so)
  */
 int sowrite(struct socket *so)
 {
-    int n, nn;
+    int n, nn, err;
     struct sbuf *sb = &so->so_rcv;
     int len = sb->sb_cc;
     struct iovec iov[2];
@@ -496,10 +499,25 @@ int sowrite(struct socket *so)
     return nn;
 
 err_disconnected:
+    err = errno;
     DEBUG_MISC(" --- sowrite disconnected, so->so_state = %x, errno = %d",
-               so->so_state, errno);
+               so->so_state, err);
     sofcantsendmore(so);
-    tcp_sockclosed(sototcpcb(so));
+    if (so->so_snd.sb_cc == so->so_snd.sb_datalen &&
+        (err == ECONNRESET || err == ECONNABORTED ||
+#ifdef _WIN32
+         err == ETIMEDOUT || err == ENETRESET ||
+#endif
+         err == EPIPE)) {
+        /*
+         * soread() resets the guest's connection for these errors, but it
+         * cannot run while the guest's buffer is full. A FIN would make what
+         * the guest still reads from it look complete.
+         */
+        tcp_drop(sototcpcb(so), err);
+    } else {
+        tcp_sockclosed(sototcpcb(so));
+    }
     return -1;
 }
 
