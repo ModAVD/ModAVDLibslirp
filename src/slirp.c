@@ -1046,6 +1046,45 @@ void slirp_unregister_poll_socket(struct socket *so)
     }
 }
 
+#ifdef _WIN32
+/*
+ * Continue the guest's connection if the non-blocking connect() of so has
+ * finished.
+ *
+ * Both select() and WSAPoll() report success as SLIRP_POLL_OUT, but a failure
+ * may not show in revents at all: select() reports it in exceptfds only, and
+ * WSAPoll() (as POLLERR | POLLHUP | POLLWRNORM) only since Windows 10 2004. A
+ * send() of zero bytes does not tell either, it fails with WSAENOTCONN whether
+ * the connect() has failed or is still going on. SO_ERROR does: it is 0 until
+ * the connect() fails and keeps the reason from then on.
+ */
+static void slirp_poll_connecting(struct socket *so, int revents)
+{
+    int err = 0;
+    socklen_t errlen = sizeof(err);
+
+    if (getsockopt(so->s, SOL_SOCKET, SO_ERROR, &err, &errlen) < 0) {
+        err = errno;
+    }
+    if (!err && !(revents & SLIRP_POLL_OUT)) {
+        return;
+    }
+
+    so->so_state &= ~SS_ISFCONNECTING;
+    if (err) {
+        DEBUG_MISC(" connect failed, SO_ERROR = %d", err);
+        /* tcp_input() will reset the guest's connection */
+        so->so_state &= SS_PERSISTENT_MASK;
+        so->so_state |= SS_NOFDREF;
+    }
+
+    /*
+     * Continue tcp_input
+     */
+    tcp_input((struct mbuf *)NULL, sizeof(struct ip), so, so->so_ffamily);
+}
+#endif
+
 void slirp_pollfds_poll(Slirp *slirp, int select_error,
                         SlirpGetREventsCb get_revents, void *opaque)
 {
@@ -1089,6 +1128,13 @@ void slirp_pollfds_poll(Slirp *slirp, int select_error,
             if (so->so_state & SS_NOFDREF || not_valid_socket(so->s)) {
                 continue;
             }
+
+#ifdef _WIN32
+            if (so->so_state & SS_ISFCONNECTING) {
+                slirp_poll_connecting(so, revents);
+                continue;
+            }
+#endif
 
 #ifndef __APPLE__
             /*
