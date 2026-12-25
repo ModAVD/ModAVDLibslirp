@@ -176,6 +176,8 @@ struct Slirp {
     int if_mru;
 
     bool disable_host_loopback;
+    uint8_t denied_host_ports[65536 / 8];
+    char *manager_port_dir;
 
     uint32_t mfr_id;
     uint8_t oob_eth_addr[ETH_ALEN];

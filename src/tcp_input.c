@@ -702,10 +702,9 @@ findso:
         return;
 
     cont_conn:
-        /* m==NULL
-         * Check if the connect succeeded
-         */
-        if (so->so_state & SS_NOFDREF) {
+        /* A new manager may have started while connect was pending.
+         * Check again before acknowledging the guest's SYN. */
+        if ((so->so_state & SS_NOFDREF) || so_manager_port_locked(so)) {
             tp = tcp_close(tp);
             goto dropwithreset;
         }

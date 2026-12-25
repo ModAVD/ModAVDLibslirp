@@ -59,6 +59,7 @@ struct socket {
     struct tcpiphdr *so_ti; /* Pointer to the original ti within
                              * so_mconn, for non-blocking connections */
     uint32_t so_urgc;
+    uint16_t loopback_port; /* TCP destination pending connect, host order */
     union slirp_sockaddr fhost; /* Foreign host */
 #define so_faddr fhost.sin.sin_addr
 #define so_fport fhost.sin.sin_port
@@ -231,6 +232,8 @@ int soreadbuf(struct socket *so, const char *buf, int size);
 
 /* Translate addr into host addr when it is a virtual address, before sending to the Internet */
 int sotranslate_out(struct socket *, struct sockaddr_storage *);
+bool so_host_port_denied(struct socket *, const struct sockaddr_storage *);
+bool so_manager_port_locked(const struct socket *);
 /* Translate addr into virtual address when it is host, before sending to the guest */
 void sotranslate_in(struct socket *, struct sockaddr_storage *);
 /* Translate connections from localhost to the real hostname */

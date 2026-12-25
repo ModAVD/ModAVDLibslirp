@@ -483,6 +483,10 @@ int tcp_fconnect(struct socket *so, unsigned short af, struct gfwd_list *head)
                      in6_equal(&p_addr->sin6_addr, &p_fwd->ex_addr6))) {
                     p_addr->sin6_addr = p_fwd->target_addr6;
                     p_addr->sin6_port = p_fwd->target_port;
+                    if (so_host_port_denied(so, &addr)) {
+                        errno = EPERM;
+                        return -1;
+                    }
                 }
             }
         }

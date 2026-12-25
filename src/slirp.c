@@ -602,6 +602,37 @@ void *slirp_timer_new(Slirp *slirp, SlirpTimerId id, void *cb_opaque)
     }
 }
 
+/* Parse the launcher's decimal TCP/UDP port list once per network.
+ * A malformed policy must not silently expose a subset of the ports. */
+static void init_host_ports(Slirp *slirp)
+{
+    const char *p = g_getenv("ANDROID_EMU_SLIRP_DENY_HOST_PORTS");
+
+    if (p && *p) {
+        for (;;) {
+            unsigned port = 0;
+
+            while (*p >= '0' && *p <= '9' && port <= UINT16_MAX) {
+                port = port * 10 + (*p++ - '0');
+            }
+            if (!port || port > UINT16_MAX || (*p && *p != ',')) {
+                g_warning("Invalid ANDROID_EMU_SLIRP_DENY_HOST_PORTS, "
+                          "refusing loopback destinations");
+                memset(slirp->denied_host_ports, 0xff,
+                       sizeof(slirp->denied_host_ports));
+                break;
+            }
+            slirp->denied_host_ports[port / 8] |= 1u << (port % 8);
+            if (!*p) {
+                break;
+            }
+            p++;
+        }
+    }
+    slirp->manager_port_dir =
+        g_strdup(g_getenv("ANDROID_EMU_SLIRP_MANAGER_PORT_DIR"));
+}
+
 Slirp *slirp_new(const SlirpConfig *cfg, const SlirpCb *callbacks, void *opaque)
 {
     Slirp *slirp;
@@ -659,6 +690,7 @@ Slirp *slirp_new(const SlirpConfig *cfg, const SlirpCb *callbacks, void *opaque)
     slirp->if_mtu = cfg->if_mtu == 0 ? IF_MTU_DEFAULT : cfg->if_mtu;
     slirp->if_mru = cfg->if_mru == 0 ? IF_MRU_DEFAULT : cfg->if_mru;
     slirp->disable_host_loopback = cfg->disable_host_loopback;
+    init_host_ports(slirp);
     slirp->enable_emu = cfg->enable_emu;
 
     if (cfg->version >= 2) {
@@ -802,6 +834,7 @@ void slirp_cleanup(Slirp *slirp)
     g_free(slirp->tftp_prefix);
     g_free(slirp->bootp_filename);
     g_free(slirp->vdomainname);
+    g_free(slirp->manager_port_dir);
     g_free(slirp);
 }
 

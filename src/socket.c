@@ -5,6 +5,11 @@
 
 #include "slirp.h"
 #include "ip_icmp.h"
+#include <fcntl.h>
+#include <glib/gstdio.h>
+#ifndef _WIN32
+#include <sys/file.h>
+#endif
 #ifdef __sun__
 #include <sys/filio.h>
 #endif
@@ -1134,6 +1139,91 @@ static bool sotranslate_out6(Slirp *s, struct socket *so, struct sockaddr_in6 *s
 }
 
 
+/* The manager can open, restart or exit while the guest runs. It holds an
+ * exclusive lock named after its TCP port from before listen until shutdown.
+ * Only probe a local TCP connect. Never read state or create a file. */
+bool so_manager_port_locked(const struct socket *so)
+{
+    const char *dir = so->slirp->manager_port_dir;
+    char *path;
+    int fd;
+    bool blocked;
+
+    if (!so->loopback_port || !dir || !*dir) {
+        return false;
+    }
+    path = g_strdup_printf("%s" G_DIR_SEPARATOR_S "%u", dir,
+                           (unsigned)so->loopback_port);
+#ifdef _WIN32
+    fd = g_open(path, _O_RDONLY | _O_NOINHERIT, 0);
+#else
+    fd = g_open(path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC, 0);
+#endif
+    if (fd < 0) {
+        blocked = errno != ENOENT;
+    } else {
+        /* A shared probe does not conflict with other guests. Closing the
+         * descriptor releases it, including for a stale file after a crash. */
+#ifdef _WIN32
+        OVERLAPPED offset = { 0 };
+        blocked = !LockFileEx((HANDLE)_get_osfhandle(fd), LOCKFILE_FAIL_IMMEDIATELY,
+                              0, 1, 0, &offset);
+        _close(fd);
+#else
+        blocked = flock(fd, LOCK_SH | LOCK_NB) != 0;
+        close(fd);
+#endif
+    }
+    g_free(path);
+    return blocked;
+}
+
+static bool local_v4(uint32_t addr)
+{
+    /* Some hosts route an unspecified destination to the local machine. */
+    return addr == 0 || (ntohl(addr) >> 24) == 127;
+}
+
+/* Look at the address actually passed to the host, including aliases, DNS
+ * translation and IPv4-mapped IPv6. The same port elsewhere remains usable. */
+bool so_host_port_denied(struct socket *so, const struct sockaddr_storage *addr)
+{
+    uint16_t port;
+
+    so->loopback_port = 0;
+    if (addr->ss_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
+        if (!local_v4(sin->sin_addr.s_addr)) {
+            return false;
+        }
+        port = ntohs(sin->sin_port);
+    } else if (addr->ss_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)addr;
+        const struct in6_addr *ip = &sin6->sin6_addr;
+        if (IN6_IS_ADDR_V4MAPPED(ip)) {
+            uint32_t v4;
+            memcpy(&v4, &ip->s6_addr[12], sizeof(v4));
+            if (!local_v4(v4)) {
+                return false;
+            }
+        } else if (!IN6_IS_ADDR_LOOPBACK(ip) && !IN6_IS_ADDR_UNSPECIFIED(ip)) {
+            return false;
+        }
+        port = ntohs(sin6->sin6_port);
+    } else {
+        return false;
+    }
+
+    if (so->slirp->denied_host_ports[port / 8] & (1u << (port % 8))) {
+        return true;
+    }
+    if (so->so_type == IPPROTO_TCP) {
+        so->loopback_port = port;
+        return so_manager_port_locked(so);
+    }
+    return false;
+}
+
 int sotranslate_out(struct socket *so, struct sockaddr_storage *addr)
 {
     bool ok = true;
@@ -1147,7 +1237,7 @@ int sotranslate_out(struct socket *so, struct sockaddr_storage *addr)
         break;
     }
 
-    if (!ok) {
+    if (!ok || so_host_port_denied(so, addr)) {
         errno = EPERM;
         return -1;
     }

@@ -10,6 +10,7 @@
 
 #define FD_SETSIZE 1024
 #include "slirp.h"
+#include <glib/gstdio.h>
 
 /* How the application polls the sockets */
 enum poll_kind {
@@ -743,6 +744,121 @@ static void test_echo(void)
     closesocket(other);
 }
 
+static void check_destination(int af, const char *ip, uint16_t port,
+                              bool denied)
+{
+    struct socket so = { .slirp = slirp, .so_type = IPPROTO_UDP };
+    struct sockaddr_storage addr;
+
+    so.so_ffamily = af;
+    so.so_fport = htons(port);
+    g_assert(inet_pton(af, ip, af == AF_INET ? (void *)&so.so_faddr :
+                                              (void *)&so.so_faddr6) == 1);
+    addr = so.fhost.ss;
+    errno = 0;
+    g_assert(sotranslate_out(&so, &addr) == (denied ? -1 : 0));
+    g_assert(!denied || errno == EPERM);
+}
+
+/* Only test listeners on OS-assigned ports receive real traffic. */
+static void test_control_ports(const SlirpConfig *cfg)
+{
+    uint16_t tcp = 0, udp = 0;
+    SOCKET listener = loopback_socket(AF_INET, SOCK_STREAM, &tcp);
+    SOCKET sink = loopback_socket(AF_INET, SOCK_DGRAM, &udp);
+    char *ports = g_strdup_printf("1,20049,%u,%u,65535",
+                                  (unsigned)tcp, (unsigned)udp);
+    char buf[16];
+    u_long nonblock = 1;
+
+    g_assert(listen(listener, 1) == 0);
+    g_assert(ioctlsocket(sink, FIONBIO, &nonblock) == 0);
+    g_assert(g_setenv("ANDROID_EMU_SLIRP_DENY_HOST_PORTS", ports, TRUE));
+    slirp = slirp_new(cfg, &callbacks, NULL);
+    g_unsetenv("ANDROID_EMU_SLIRP_DENY_HOST_PORTS");
+    g_free(ports);
+
+    check_destination(AF_INET, "10.0.2.2", 20049, true);
+    check_destination(AF_INET, "127.0.0.2", 1, true);
+    check_destination(AF_INET, "0.0.0.0", 65535, true);
+    check_destination(AF_INET, "255.255.255.255", 20049, true);
+    check_destination(AF_INET6, "fec0::9", 20049, true);
+    check_destination(AF_INET6, "::1", 20049, true);
+    check_destination(AF_INET6, "::", 20049, true);
+    check_destination(AF_INET6, "::ffff:127.0.0.1", 20049, true);
+    check_destination(AF_INET, "10.0.2.2", 7890, false);
+    check_destination(AF_INET, "192.0.2.1", 20049, false);
+    check_destination(AF_INET6, "2001:db8::1", 20049, false);
+    check_destination(AF_INET6, "::ffff:192.0.2.1", 20049, false);
+    guest_tcp(AF_INET, 32000, tcp, GUEST_ISS, 0, TH_SYN);
+    g_assert(count_sockets(&slirp->tcb) == 0 && registered == 0);
+    guest_udp(32001, udp);
+    g_assert(recv(sink, buf, sizeof(buf), 0) < 0 && errno == EAGAIN);
+    slirp_cleanup(slirp);
+    g_assert(registered == 0);
+    closesocket(sink);
+    closesocket(listener);
+
+    /* Invalid input cannot truncate the policy or affect remote hosts. */
+    g_assert(g_setenv("ANDROID_EMU_SLIRP_DENY_HOST_PORTS", "65536,1", TRUE));
+    slirp = slirp_new(cfg, &callbacks, NULL);
+    g_unsetenv("ANDROID_EMU_SLIRP_DENY_HOST_PORTS");
+    check_destination(AF_INET, "10.0.2.2", 20049, true);
+    check_destination(AF_INET, "192.0.2.1", 20049, false);
+    slirp_cleanup(slirp);
+}
+
+static void test_manager_port(const SlirpConfig *cfg)
+{
+    uint16_t manager = 0;
+    SOCKET ui = loopback_socket(AF_INET, SOCK_STREAM, &manager);
+    char *dir = g_dir_make_tmp("slirp-XXXXXX", NULL);
+    char *path;
+    gunichar2 *wide;
+    HANDLE lock;
+    OVERLAPPED offset = { 0 };
+
+    g_assert(dir && listen(ui, 2) == 0);
+    path = g_strdup_printf("%s\\%u", dir, (unsigned)manager);
+    wide = g_utf8_to_utf16(path, -1, NULL, NULL, NULL);
+    g_assert(wide);
+    g_assert(g_setenv("ANDROID_EMU_SLIRP_MANAGER_PORT_DIR", dir, TRUE));
+    slirp = slirp_new(cfg, &callbacks, NULL);
+    g_unsetenv("ANDROID_EMU_SLIRP_MANAGER_PORT_DIR");
+
+    /* Mark a manager after boot, also while a connect is pending. */
+    guest_tcp(AF_INET, 32002, manager, GUEST_ISS, 0, TH_SYN);
+    g_assert(count_sockets(&slirp->tcb) == 1);
+    lock = CreateFileW(wide, GENERIC_READ | GENERIC_WRITE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_NEW,
+                       FILE_ATTRIBUTE_NORMAL, NULL);
+    g_assert(lock != INVALID_HANDLE_VALUE);
+    g_assert(LockFileEx(lock, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY,
+                        0, MAXDWORD, MAXDWORD, &offset));
+    memset(&rx, 0, sizeof(rx));
+    g_assert(wait_tcp(USE_WSAPOLL, TH_SYN | TH_RST, 5000));
+    g_assert((rx.tcp_flags & (TH_SYN | TH_RST)) == TH_RST);
+    guest_tcp(AF_INET, 32003, manager, GUEST_ISS, 0, TH_SYN);
+    g_assert(count_sockets(&slirp->tcb) == 0);
+    check_destination(AF_INET, "10.0.2.2", manager, false);
+    test_connect(AF_INET, USE_WSAPOLL);
+    test_keepalive_hostfwd();
+    CloseHandle(lock);
+    /* A stale but unlocked file must not block reuse by a local service. */
+    memset(&rx, 0, sizeof(rx));
+    guest_tcp(AF_INET, 32004, manager, GUEST_ISS, 0, TH_SYN);
+    g_assert(wait_tcp(USE_WSAPOLL, TH_SYN | TH_RST, 5000));
+    g_assert(rx.tcp_flags == (TH_SYN | TH_ACK));
+    slirp_cleanup(slirp);
+    g_assert(registered == 0);
+    closesocket(ui);
+    g_assert(g_remove(path) == 0 && g_rmdir(dir) == 0);
+    g_free(wide);
+    g_free(path);
+    g_free(dir);
+    printf("  guest control port isolation ok\n");
+}
+
 /*
  * The optional arguments are the keepalive timers to expect if the
  * environment overrides them.
@@ -791,6 +907,8 @@ int main(int argc, char *argv[])
 
     slirp_cleanup(slirp);
     g_assert(registered == 0);
+    test_control_ports(&cfg);
+    test_manager_port(&cfg);
     CloseHandle(event);
     printf("ok\n");
     return 0;
